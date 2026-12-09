@@ -11,12 +11,13 @@ import asyncio
 import uuid
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from app.core.context import RequestContext
 from app.core.enums import RoleName
 from app.core.exceptions import AppError
 from app.core.security import hash_password
+from app.db.locking import OWNER_GOVERNANCE_LOCK_KEY
 from app.db.session import SessionLocal
 from app.models.audit import AuditLog
 from app.models.role import Role
@@ -31,44 +32,99 @@ CTX = RequestContext(
 )
 
 
-def _make_coordinated_lock(real_lock):
-    """Wrap the real advisory lock so both tasks truly overlap.
+class AdvisoryLockCoordinator:
+    """Deterministically prove a real PostgreSQL lock wait.
 
-    The first caller holds the real PostgreSQL transaction lock and waits
-    until the second caller has reached the lock. The second caller then
-    blocks inside the real ``pg_advisory_xact_lock``. Only after that does the
-    first caller continue to commit. The production lock implementation is
-    unchanged; this only adds deterministic scheduling around it.
+    The first caller that acquires the real transaction advisory lock pauses
+    before doing any work. A separate PostgreSQL connection polls
+    ``pg_locks``/``pg_stat_activity`` until it observes the second caller
+    blocked on that exact advisory lock (``granted = false`` and
+    ``wait_event = 'advisory'``). Only then is the holder released. The
+    production lock implementation is used unchanged.
     """
-    calls = 0
-    second_attempting = asyncio.Event()
 
-    async def coordinated(db):
-        nonlocal calls
-        calls += 1
-        attempt = calls
-        if attempt == 2:
-            second_attempting.set()
-        await real_lock(db)
-        if attempt == 1:
-            await asyncio.wait_for(second_attempting.wait(), timeout=10)
+    def __init__(self, real_lock) -> None:
+        self._real_lock = real_lock
+        self._holder_paused = False
+        self.release_holder = asyncio.Event()
 
-    return coordinated
+    async def lock(self, db) -> None:
+        await self._real_lock(db)
+        if not self._holder_paused:
+            self._holder_paused = True
+            await asyncio.wait_for(self.release_holder.wait(), timeout=15)
+
+
+classid = (OWNER_GOVERNANCE_LOCK_KEY >> 32) & 0xFFFFFFFF
+objid = OWNER_GOVERNANCE_LOCK_KEY & 0xFFFFFFFF
+
+_WAITING_LOCK_QUERY = text(
+    """
+    SELECT count(*)
+    FROM pg_locks l
+    JOIN pg_stat_activity a ON a.pid = l.pid
+    WHERE l.locktype = 'advisory'
+      AND l.granted = false
+      AND l.classid = CAST(:classid AS oid)
+      AND l.objid = CAST(:objid AS oid)
+      AND l.objsubid = 1
+      AND a.wait_event_type = 'Lock'
+      AND a.wait_event = 'advisory'
+    """
+)
+
+
+async def _wait_for_postgres_lock_waiter(timeout: float = 10.0) -> int:
+    """Poll a separate connection until PostgreSQL reports the waiter."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    async with SessionLocal() as monitor:
+        while loop.time() < deadline:
+            count = (
+                await monitor.scalar(
+                    _WAITING_LOCK_QUERY,
+                    {"classid": classid, "objid": objid},
+                )
+                or 0
+            )
+            if count > 0:
+                return count
+            await asyncio.sleep(0.05)
+    raise AssertionError(
+        "PostgreSQL never reported a waiter on the owner advisory lock"
+    )
+
+
+async def _run_with_real_lock_contention(coordinator, coroutines):
+    """Start both operations, prove the DB wait, then release the holder."""
+    tasks = [asyncio.create_task(coroutine) for coroutine in coroutines]
+    try:
+        waiter_count = await _wait_for_postgres_lock_waiter()
+        assert waiter_count >= 1
+    except Exception:
+        coordinator.release_holder.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    coordinator.release_holder.set()
+    return await asyncio.gather(*tasks)
 
 
 @pytest.fixture
 def coordinated_owner_lock(monkeypatch):
     from app.db import locking
 
-    coordinated = _make_coordinated_lock(locking.acquire_owner_governance_lock)
+    coordinator = AdvisoryLockCoordinator(
+        locking.acquire_owner_governance_lock
+    )
     monkeypatch.setattr(
-        "app.services.user_service.acquire_owner_governance_lock", coordinated
+        "app.services.user_service.acquire_owner_governance_lock",
+        coordinator.lock,
     )
     monkeypatch.setattr(
         "app.services.bootstrap_service.acquire_owner_governance_lock",
-        coordinated,
+        coordinator.lock,
     )
-    return coordinated
+    return coordinator
 
 
 async def _bootstrap(username: str, email: str) -> tuple[str, str]:
@@ -172,9 +228,12 @@ async def _active_owner_count() -> int:
 async def test_concurrent_bootstrap_only_one_succeeds(
     coordinated_owner_lock,
 ) -> None:
-    results = await asyncio.gather(
-        _bootstrap("boot-a", "boot-a@example.com"),
-        _bootstrap("boot-b", "boot-b@example.com"),
+    results = await _run_with_real_lock_contention(
+        coordinated_owner_lock,
+        [
+            _bootstrap("boot-a", "boot-a@example.com"),
+            _bootstrap("boot-b", "boot-b@example.com"),
+        ],
     )
 
     outcomes = sorted(result[0] for result in results)
@@ -211,9 +270,12 @@ async def test_concurrent_owner_demotions_keep_one_active_owner(
     owner1, owner2 = await _create_two_owners()
 
     # Owner 1 demotes owner 2 while owner 2 demotes owner 1.
-    results = await asyncio.gather(
-        _demote(owner1, owner2),
-        _demote(owner2, owner1),
+    results = await _run_with_real_lock_contention(
+        coordinated_owner_lock,
+        [
+            _demote(owner1, owner2),
+            _demote(owner2, owner1),
+        ],
     )
 
     assert results.count("ok") == 1
@@ -227,9 +289,12 @@ async def test_concurrent_owner_deactivations_keep_one_active_owner(
     owner1, owner2 = await _create_two_owners()
 
     # Owner 1 deactivates owner 2 while owner 2 deactivates owner 1.
-    results = await asyncio.gather(
-        _deactivate(owner1, owner2),
-        _deactivate(owner2, owner1),
+    results = await _run_with_real_lock_contention(
+        coordinated_owner_lock,
+        [
+            _deactivate(owner1, owner2),
+            _deactivate(owner2, owner1),
+        ],
     )
 
     assert results.count("ok") == 1
