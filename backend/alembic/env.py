@@ -12,9 +12,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.core.config import settings
 from app.db.base import Base
-
-# Import models here so they are registered on Base.metadata.
-# from app.models import node  # noqa: F401  (future)
+import app.models  # noqa: F401  - registers models on Base.metadata
 
 config = context.config
 

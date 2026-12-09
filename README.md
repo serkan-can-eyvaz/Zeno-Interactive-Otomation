@@ -2,10 +2,11 @@
 
 Central control plane for Zeno Interactive's distributed production nodes.
 
-This repository contains **Task 01: Foundation Architecture & Local Development
-Environment**. It provides the runnable skeleton of the system — frontend,
-backend, database wiring and container infrastructure — with no agent,
-authentication or orchestration features implemented yet.
+This repository contains **Task 02: Database and User System**, built on the
+approved Task 01 foundation. It provides the runnable skeleton — frontend,
+backend, database wiring and container infrastructure — plus the user,
+authentication, session, RBAC, team and audit-log foundation. Node agents and
+AI orchestration are not implemented yet.
 
 ---
 
@@ -13,21 +14,26 @@ authentication or orchestration features implemented yet.
 
 Zeno Control Center is the shared web application through which the Zeno
 Interactive team will manage computers ("Zeno Nodes"), AI agents, tasks and
-pipelines. This task establishes only the foundation:
+pipelines. The current state includes:
 
 - A Next.js application shell that identifies the product and shows live
   backend/database status.
 - A modular-monolith FastAPI backend with versioned routes, structured errors,
   environment-based configuration and database wiring.
+- Server-side authentication with Argon2id password hashes, opaque hashed
+  session tokens, HttpOnly cookies and CSRF protection.
+- Central RBAC (owner/admin/member/viewer), user management, the Team Manager
+  data foundation and an append-only audit log.
 - PostgreSQL managed through Docker Compose, with SQLAlchemy and Alembic.
 - Docker images and health checks designed to run the same way on a Windows
   development PC and later on a Linux VDS.
 
 ### Explicit non-goals (deferred)
 
-- Authentication and user roles (Task 02).
-- Node Agent implementation.
+- Frontend login or dashboard UI (the API is ready; UI comes later).
+- Node Agent implementation and real node registration.
 - AI orchestration, task routing and pipelines.
+- Email invitations / external notification delivery, MFA.
 - Any hardcoded PC01–PC04 nodes. Nodes will be **dynamically registered** in a
   later task; nothing in this foundation assumes a fixed number of computers.
 
@@ -63,6 +69,12 @@ The frontend talks to the backend directly over HTTP. The backend URL is
 configurable through `NEXT_PUBLIC_API_URL`, so the same images work on
 `localhost` and on a Linux VDS with a different public hostname.
 
+Inside the backend, HTTP concerns (`app/api`), business logic (`app/services`),
+security primitives (`app/core`), persistence (`app/models`, `app/db`) and
+request/response contracts (`app/schemas`) are separated. The RBAC permission
+matrix lives in `app/core/permissions.py`; endpoints request a permission from
+the central authorization dependency rather than checking role names inline.
+
 ---
 
 ## Repository structure
@@ -77,16 +89,21 @@ Zeno-Interactive-Otomation/
 ├── Docs/                     # Project vision / technical reference
 │
 ├── backend/
-│   ├── alembic/              # Migration environment + baseline revision
+│   ├── alembic/              # Migrations (baseline + user system)
 │   ├── alembic.ini
 │   ├── app/
 │   │   ├── api/v1/
-│   │   │   ├── endpoints/health.py
+│   │   │   ├── deps.py       # auth, RBAC and CSRF dependencies
+│   │   │   ├── endpoints/    # health, auth, users, teams, audit
 │   │   │   └── router.py     # Aggregate v1 router
-│   │   ├── core/             # config, logging, errors, middleware
-│   │   ├── db/               # engine, sessions, declarative base
+│   │   ├── cli/bootstrap.py  # one-time first-owner creation
+│   │   ├── core/             # config, security, permissions, errors
+│   │   ├── db/               # engine, sessions, base, role seed
+│   │   ├── models/           # User, Role, Team, Session, AuditLog
+│   │   ├── schemas/          # Pydantic request/response contracts
+│   │   ├── services/         # auth, user, team, audit, bootstrap logic
 │   │   └── main.py           # FastAPI factory and lifespan
-│   ├── tests/
+│   ├── tests/                # unit + API + DB integration tests
 │   ├── Dockerfile
 │   ├── requirements.txt
 │   └── requirements-dev.txt
@@ -109,9 +126,11 @@ Zeno-Interactive-Otomation/
 | Layer          | Technology                                     |
 | -------------- | ---------------------------------------------- |
 | Frontend       | Next.js 16 (App Router), React 19, TypeScript  |
-| Styling        | Tailwind CSS 3                                 |
+| Styling        | Tailwind CSS 3 (no auth UI yet)                 |
 | Backend        | Python 3.12, FastAPI, Pydantic v2              |
 | Configuration  | pydantic-settings (environment variables)      |
+| Password hashing | Argon2id (`argon2-cffi`)                     |
+| Sessions       | Opaque random tokens, SHA-256 hashed at rest   |
 | Database       | PostgreSQL 16                                  |
 | ORM / migrate  | SQLAlchemy 2 (async, asyncpg), Alembic         |
 | Infrastructure | Docker Compose                                 |
@@ -190,8 +209,17 @@ Copy-Item .env.example .env
 | `BACKEND_PORT`        | Host port for the backend                            | `8000`                               |
 | `FRONTEND_PORT`       | Host port for the frontend                           | `3000`                               |
 | `ZENO_POSTGRES_PORT`  | Loopback host port for PostgreSQL                    | `5433`                               |
+| `SESSION_TTL_HOURS`   | Server-side session lifetime in hours                | `12`                                 |
+| `SESSION_COOKIE_SECURE` | Send cookies only over HTTPS (enable in production) | `false`                              |
+| `AUTH_MAX_LOGIN_ATTEMPTS` | Failed logins allowed per window                  | `5`                                  |
+| `AUTH_RATE_LIMIT_WINDOW_SECONDS` | Login rate-limit window                   | `900`                                |
+| `BOOTSTRAP_OWNER_USERNAME` | Optional CLI input for first-owner creation     | unset                                |
+| `BOOTSTRAP_OWNER_EMAIL`    | Optional CLI input for first-owner creation     | unset                                |
+| `BOOTSTRAP_OWNER_PASSWORD` | Optional CLI input; prefer the interactive prompt | unset                              |
 
 `ZENO_POSTGRES_PASSWORD` and the password inside `ZENO_DATABASE_URL` must match.
+Bootstrap variables are only read by the one-time CLI command; never commit
+real values.
 
 > Database variables are `ZENO_`-prefixed deliberately. Docker Compose lets
 > host-machine environment variables override `.env`, so generic names like
@@ -227,6 +255,30 @@ the schema is migrated automatically.
 > installed on Windows. The backend reaches the database over the internal
 > Compose network at `db:5432`; no host publishing is needed for the
 > application to work.
+
+### Create the first Owner (required once)
+
+There is no public signup. On a fresh database the user table is empty, so
+authentication cannot be used until the one-time bootstrap runs:
+
+```powershell
+docker compose exec backend python -m app.cli.bootstrap `
+  --username owner `
+  --email owner@example.com `
+  --first-name "Owner" `
+  --last-name "Account"
+```
+
+The password is prompted securely (or read from `BOOTSTRAP_OWNER_PASSWORD`).
+The command:
+
+- creates the **first and only** bootstrap owner,
+- refuses to run once **any** user exists, so it cannot overwrite an existing
+  installation,
+- stores an Argon2id hash and writes a `bootstrap_owner_created` audit entry.
+
+Run it a second time and it exits with code 2. Later owners are created by an
+existing owner through `POST /api/v1/users` with `"role": "owner"`.
 
 Stop the stack:
 
@@ -283,13 +335,35 @@ in `CORS_ORIGINS`.
 
 ## API
 
-| Method | Path             | Description                                        |
-| ------ | ---------------- | -------------------------------------------------- |
-| GET    | `/`              | Service metadata                                   |
-| GET    | `/health`        | Liveness — process is up                           |
-| GET    | `/api/v1/health` | Readiness — process + PostgreSQL connectivity      |
-| GET    | `/docs`          | Swagger UI                                         |
-| GET    | `/openapi.json`  | OpenAPI schema                                     |
+| Method | Path                                        | Auth / permission            |
+| ------ | ------------------------------------------- | ---------------------------- |
+| GET    | `/`                                         | public                       |
+| GET    | `/health`                                   | public — liveness            |
+| GET    | `/api/v1/health`                            | public — readiness + DB      |
+| POST   | `/api/v1/auth/login`                        | public                       |
+| POST   | `/api/v1/auth/logout`                       | session + CSRF               |
+| GET    | `/api/v1/auth/me`                           | session                      |
+| POST   | `/api/v1/auth/change-password`              | session + CSRF               |
+| GET    | `/api/v1/auth/sessions`                     | session (own sessions)       |
+| DELETE | `/api/v1/auth/sessions/{session_id}`        | session + CSRF (own only)    |
+| GET    | `/api/v1/users`                             | `users:view`                 |
+| POST   | `/api/v1/users`                             | `users:create` + CSRF        |
+| GET    | `/api/v1/users/{user_id}`                   | `users:view` (self allowed)  |
+| PATCH  | `/api/v1/users/{user_id}`                   | `users:update` / self fields |
+| POST   | `/api/v1/users/{user_id}/deactivate`        | `users:deactivate` + CSRF    |
+| POST   | `/api/v1/users/{user_id}/activate`          | `users:deactivate` + CSRF    |
+| POST   | `/api/v1/users/{user_id}/revoke-sessions`   | `users:revoke_sessions`      |
+| GET    | `/api/v1/teams`                             | `teams:view`                 |
+| POST   | `/api/v1/teams`                             | `teams:manage` + CSRF        |
+| GET    | `/api/v1/teams/{team_id}/members`           | `team_members:view`          |
+| POST   | `/api/v1/teams/{team_id}/members`           | `team_members:manage` + CSRF |
+| PATCH  | `/api/v1/teams/{team_id}/members/{id}`      | `team_members:manage` + CSRF |
+| POST   | `/api/v1/teams/{team_id}/members/{id}/deactivate` | `team_members:manage` + CSRF |
+| GET    | `/api/v1/audit-logs`                        | `audit:view`                 |
+| GET    | `/docs`, `/openapi.json`                    | public — OpenAPI             |
+
+> `POST`, `PATCH` and `DELETE` requests made with a session cookie must also
+> send `X-CSRF-Token` equal to the `zeno_csrf` cookie (double-submit CSRF).
 
 All errors use one envelope:
 
@@ -306,6 +380,115 @@ All errors use one envelope:
 
 Every response carries an `X-Request-ID` header (client-supplied values are
 preserved), which is also echoed in error payloads.
+
+### Example: log in and call a protected endpoint
+
+```powershell
+# Session + CSRF cookies are set by the login response.
+curl.exe -c cookies.txt -X POST http://localhost:8000/api/v1/auth/login `
+  -H "Content-Type: application/json" `
+  -d '{\"identifier\":\"owner\",\"password\":\"<your-password>\"}'
+
+# The response body contains `csrf_token`; send it on state-changing requests.
+curl.exe -b cookies.txt http://localhost:8000/api/v1/auth/me
+curl.exe -b cookies.txt -X POST http://localhost:8000/api/v1/teams `
+  -H "Content-Type: application/json" -H "X-CSRF-Token: <csrf_token>" `
+  -d '{\"name\":\"Art Team\"}'
+```
+
+---
+
+## User system
+
+### Data model
+
+| Table              | Purpose                                                        |
+| ------------------ | -------------------------------------------------------------- |
+| `roles`            | Seeded system roles: owner, admin, member, viewer               |
+| `users`            | Account, Argon2id hash, role FK, active flag, last login, timestamps |
+| `user_sessions`    | Hashed opaque session token, expiry, revocation, IP/user agent  |
+| `teams`            | Collaboration groups (Team Manager foundation)                 |
+| `team_memberships` | User↔team link, team role (`lead`/`member`/`viewer`), active/inactive |
+| `audit_logs`       | Append-only security events                                    |
+
+- Emails and usernames are normalised to lowercase and protected by unique
+  constraints. UUIDs are used for user, team, session and audit identifiers.
+- Domain timestamps are timezone-aware UTC.
+- Users are deactivated rather than deleted, preserving FK integrity. Sessions
+  revoke on deactivation; memberships can be set inactive without deleting
+  history.
+- Foreign keys are ready for later relations to nodes, agents, tasks and
+  pipelines.
+
+### Authentication and sessions
+
+- Passwords are hashed with **Argon2id**; the hash is never returned by the API
+  and rehashed on login when parameters change.
+- Password policy: at least 12 characters with lower, upper, digit and symbol.
+- Login accepts a username or email. Unknown user, wrong password and inactive
+  account all return the same `401 invalid_credentials` message.
+- Failed logins are rate limited per username+IP (default 5 failures / 15
+  minutes → `429 rate_limited`).
+- Sessions are **server-side**: a random 48-byte opaque token is sent to the
+  client; only its SHA-256 hash is stored. Sessions are centrally revocable.
+- `zeno_session` cookie is `HttpOnly`, `SameSite=Lax`, path `/`, with a
+  configurable TTL. Set `SESSION_COOKIE_SECURE=true` behind HTTPS.
+- `zeno_csrf` is a readable companion cookie; state-changing requests must echo
+  it in `X-CSRF-Token` (double-submit CSRF).
+- Logout revokes the session. Password change revokes **all** sessions.
+  Deactivation and role changes also revoke the affected user's sessions.
+- Session listing exposes only metadata (id, timestamps, IP/user-agent,
+  current flag) — never tokens.
+
+### Roles and permissions
+
+Permissions are defined once in `app/core/permissions.py`; endpoints depend on
+`require_permission(...)`. The initial matrix:
+
+| Action                       | Owner | Admin | Member | Viewer |
+| ---------------------------- | :---: | :---: | :----: | :----: |
+| View users                   |  ✓    |  ✓    |   ✓    |   ✗    |
+| Create users                 |  ✓    |  ✓    |   ✗    |   ✗    |
+| Update users / change role   |  ✓    |  ✓*   |   ✗    |   ✗    |
+| Deactivate / activate users  |  ✓    |  ✓*   |   ✗    |   ✗    |
+| Revoke another user's sessions | ✓   |  ✓*   |   ✗    |   ✗    |
+| View own profile             |  ✓    |  ✓    |   ✓    |   ✓    |
+| Change own password          |  ✓    |  ✓    |   ✓    |   ✓    |
+| View teams / members         |  ✓    |  ✓    |   ✓    |   ✓    |
+| Create teams / manage members|  ✓    |  ✓    |   ✗    |   ✗    |
+| View audit log               |  ✓    |  ✓    |   ✗    |   ✗    |
+
+`*` Admins cannot modify owner accounts or grant the owner role. Additional
+safeguards:
+
+- The last active owner cannot be deactivated or demoted.
+- Users cannot change their own role or deactivate themselves.
+- Member/profile updates only expose self-service fields; no UI/API trust is
+  placed in the frontend.
+- Team roles are collaborative metadata; system authorization always uses the
+  user's system role.
+
+### Team Manager foundation
+
+Teams and memberships are stored with their own role and status. Membership
+creation, update and deactivation are audited. Inactive memberships are
+excluded from the default member list (`?include_inactive=true` shows history).
+No email invitation service is implemented; the schema is ready for that later.
+
+### Audit log
+
+`app/services/audit_service.py` is the only writer. Entries contain event type,
+actor (nullable for failed logins/bootstrap), resource, result, request ID,
+IP address and optional non-sensitive detail. Recorded events include:
+
+`login_success`, `login_failure`, `logout`, `user_created`, `user_updated`,
+`user_deactivated`, `user_activated`, `role_changed`,
+`team_membership_changed`, `team_created`, `password_changed`,
+`session_revoked`, `bootstrap_owner_created`.
+
+Passwords and raw session tokens are never written. Audit rows are exposed
+through a read-only endpoint and the database migration installs a trigger that
+rejects `UPDATE`/`DELETE` on `audit_logs`.
 
 ---
 
@@ -370,11 +553,15 @@ All three services should report `healthy`.
 ## Database and migrations
 
 - Engine: SQLAlchemy 2 async (`asyncpg`).
-- Models: inherit from `app.db.base.Base`.
+- Models: inherit from `app.db.base.Base` and are registered via
+  `app/models/__init__.py`.
 - Alembic reads the URL from application settings; no credentials live in
   `alembic.ini`.
-- Revision `0001_baseline` is intentionally empty — domain tables arrive in
-  later tasks.
+- Revision `0001_baseline` is empty; `0002_user_system` creates the role,
+  user, session, team, membership and audit tables, seeds the four roles and
+  installs the append-only audit trigger.
+- Fresh `alembic upgrade head` and `downgrade base` → `upgrade head` have both
+  been verified on a clean database.
 
 ```powershell
 cd backend
@@ -394,15 +581,45 @@ docker compose exec backend python -c "import asyncio; from app.db.session impor
 
 ## Tests
 
+The suite requires PostgreSQL. The simplest way to run it is inside the Compose
+network, where the test database is created automatically:
+
+```powershell
+docker compose up -d db
+docker compose run --rm --no-deps `
+  -v "${PWD}/backend:/app" -w /app `
+  -e DATABASE_URL=postgresql+asyncpg://zeno:change-me-strong-password@db:5432/zeno_control_center `
+  -e APP_ENV=test `
+  backend sh -c "pip install -q -r requirements-dev.txt && python -m pytest -q"
+```
+
+Or locally after activating a virtualenv (the backend must be able to reach the
+database):
+
 ```powershell
 cd backend
 pip install -r requirements-dev.txt
 pytest
 ```
 
-The included tests cover the liveness endpoint, request-ID propagation and the
-structured 404 error envelope. The database readiness path is exercised by the
-Compose health checks and the manual commands above.
+`tests/conftest.py` derives a dedicated `<database>_test` database, creates it
+if needed, builds the schema from the ORM metadata and truncates data between
+tests. It never touches the development database. Tests cover:
+
+- user creation, unique email/username, Argon2id hashing, inactive login,
+- login success/failure with identical errors, rate limiting, logout, expired
+  sessions, session listing/revocation, password change and old-password
+  invalidation,
+- cookie flags, CSRF rejection and acceptance,
+- RBAC for anonymous, viewer, member, admin and owner, self-escalation,
+  last-owner safeguard, admin/owner boundaries,
+- session revocation on deactivation and role change,
+- team membership create/update/deactivate and audit entries,
+- audit event coverage and absence of secrets,
+- one-time bootstrap creation and second-run refusal,
+- existing health, error-envelope and request-ID tests.
+
+Current result: **47 passed**.
 
 ---
 
@@ -437,6 +654,29 @@ netstat -ano | findstr :8000
   `ZENO_POSTGRES_PASSWORD`.
 - From inside Compose, the host must be `db`, not `localhost`.
 
+**Login returns `401 invalid_credentials`**
+- Verify the account exists, is active (`is_active=true`) and the password is
+  correct. The message is intentionally identical for every failure case.
+- If you have not created an owner yet, run the bootstrap command above.
+
+**`403 csrf_failed` on POST/PATCH/DELETE**
+Send the `X-CSRF-Token` header with the value of the `zeno_csrf` cookie (or the
+`csrf_token` from the login response). A stale cookie after logout also causes
+this; log in again.
+
+**`429 rate_limited` during login**
+Wait for the retry window (`AUTH_RATE_LIMIT_WINDOW_SECONDS`, default 900 s) or
+restart the backend process (the limiter is in-memory).
+
+**Bootstrap says "the database already contains users"**
+This is expected: the one-time command is permanently disabled after the first
+account exists. Use an owner account to create further users via the API. To
+start over in development, `docker compose down -v` and bring the stack back up.
+
+**Tests cannot connect / use the wrong database**
+Run them with `APP_ENV=test` and a `DATABASE_URL` the container can reach.
+`ZENO_TEST_DATABASE_URL` can override the derived `<database>_test` name.
+
 **`alembic` cannot connect**
 Run Alembic from `backend/` and ensure `DATABASE_URL` is set (root `.env` or
 `backend/.env`) with the correct host for where the command runs.
@@ -461,11 +701,25 @@ docker compose up --build
 ## Security notes
 
 - No secrets are committed. `.env` files are ignored; only `.env.example`
-  templates are tracked.
-- Database credentials are supplied through environment variables.
-- CORS is restricted to configured origins.
-- Authentication, authorization and secret management are **out of scope for
-  Task 01** and arrive in a later task.
+  templates are tracked. The bootstrap flow never introduces default
+  credentials.
+- Passwords: Argon2id, strong policy, no plaintext storage, rehash on login.
+- Sessions: 288-bit opaque tokens, only SHA-256 hashes stored, HttpOnly,
+  SameSite=Lax cookies, configurable expiry, server-side revocation.
+- CSRF: double-submit cookie + `X-CSRF-Token` on unsafe methods.
+- RBAC is enforced in the backend by a central permission dependency; hiding
+  UI is never the control.
+- Brute-force protection: per username+IP login rate limiting. The limiter is
+  in-memory, so a multi-process/multi-instance deployment should move it to a
+  shared store.
+- Audit log is append-only (no mutation endpoints and a DB trigger blocking
+  UPDATE/DELETE). It never stores passwords or raw tokens.
+- Production: set `SESSION_COOKIE_SECURE=true`, serve over HTTPS, replace the
+  example database password, and terminate TLS at a trusted proxy. The app
+  currently uses the direct client IP; forwarding-header trust must be added
+  deliberately before relying on proxy-provided IPs.
+- Email delivery, MFA and password reset are not implemented yet; the schema
+  does not conflict with adding them later.
 
 ---
 
@@ -474,8 +728,8 @@ docker compose up --build
 | Task   | Scope                                                        |
 | ------ | ------------------------------------------------------------ |
 | Task 01| Foundation: repo, frontend shell, API, database, Compose      |
-| Task 02| Authentication, users and roles                               |
-| Later  | Dynamic Zeno Nodes, Node Agents, task routing, AI orchestration, pipelines |
+| Task 02| ✅ Database and user system: auth, sessions, RBAC, teams, audit |
+| Later  | Frontend auth UI, dynamic Zeno Nodes, Node Agents, task routing, AI orchestration, pipelines |
 
 ---
 

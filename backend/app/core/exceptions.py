@@ -112,12 +112,23 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def _handle_validation_error(
         request: Request, exc: RequestValidationError
     ) -> JSONResponse:
+        # Only expose field locations and messages. Pydantic's raw errors can
+        # contain non-serialisable objects and the rejected input value, which
+        # must never be echoed back (it may contain passwords).
+        details = [
+            {
+                "loc": list(error.get("loc", [])),
+                "msg": error.get("msg", "Invalid value."),
+                "type": error.get("type", "value_error"),
+            }
+            for error in exc.errors()
+        ]
         return _error_response(
             request,
             status_code=422,
             code="validation_error",
             message="Request validation failed.",
-            details=exc.errors(),
+            details=details,
         )
 
     @app.exception_handler(Exception)

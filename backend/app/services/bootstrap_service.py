@@ -1,0 +1,87 @@
+"""One-time creation of the first Owner account."""
+
+from __future__ import annotations
+
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.enums import AuditEventType, AuditResult, RoleName
+from app.core.exceptions import AppError
+from app.core.security import hash_password
+from app.models.user import User
+from app.schemas.user import UserCreate
+from app.services import audit_service
+from app.services.user_service import get_role
+
+
+class BootstrapError(Exception):
+    """Raised when bootstrap is unsafe or the input is invalid."""
+
+
+async def create_first_owner(
+    db: AsyncSession,
+    *,
+    username: str,
+    email: str,
+    password: str,
+    first_name: str,
+    last_name: str,
+) -> User:
+    """Create the first owner if and only if the user table is empty.
+
+    Once any account exists the bootstrap path is permanently disabled, so a
+    second invocation can never overwrite or duplicate the initial owner.
+    """
+    user_count = await db.scalar(select(func.count(User.id))) or 0
+    if user_count > 0:
+        raise BootstrapError(
+            "Bootstrap is disabled: the database already contains users."
+        )
+
+    try:
+        payload = UserCreate(
+            username=username,
+            email=email,
+            password=password,
+            first_name=first_name,
+            last_name=last_name,
+            role=RoleName.OWNER,
+        )
+    except Exception as exc:  # pydantic ValidationError -> safe message
+        raise BootstrapError(f"Invalid bootstrap values: {exc}") from exc
+
+    role = await get_role(db, RoleName.OWNER)
+    user = User(
+        first_name=payload.first_name,
+        last_name=payload.last_name,
+        username=payload.username,
+        email=payload.email,
+        password_hash=hash_password(payload.password),
+        role=role,
+        role_id=role.id,
+        is_active=True,
+    )
+    db.add(user)
+    try:
+        await db.flush()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise BootstrapError("Bootstrap failed due to a data conflict.") from exc
+
+    try:
+        await audit_service.record(
+            db,
+            event_type=AuditEventType.BOOTSTRAP_OWNER_CREATED,
+            result=AuditResult.SUCCESS,
+            actor_user_id=None,
+            resource_type="user",
+            resource_id=str(user.id),
+            detail={"role": RoleName.OWNER.value},
+        )
+        await db.commit()
+    except AppError as exc:
+        await db.rollback()
+        raise BootstrapError(str(exc)) from exc
+
+    return user

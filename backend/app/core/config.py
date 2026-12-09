@@ -41,6 +41,21 @@ class Settings(BaseSettings):
     )
     db_health_timeout_seconds: float = 3.0
 
+    # Authentication / sessions
+    session_cookie_name: str = "zeno_session"
+    csrf_cookie_name: str = "zeno_csrf"
+    session_ttl_hours: int = 12
+    session_cookie_secure: bool = False
+    auth_max_login_attempts: int = 5
+    auth_rate_limit_window_seconds: int = 900
+
+    @field_validator("session_ttl_hours", "auth_max_login_attempts")
+    @classmethod
+    def _require_positive(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("value must be greater than zero")
+        return value
+
     @field_validator("log_level")
     @classmethod
     def _normalise_log_level(cls, value: str) -> str:

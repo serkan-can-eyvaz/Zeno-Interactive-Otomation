@@ -14,15 +14,20 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
+from sqlalchemy.pool import NullPool
 
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
+# Tests use per-test event loops, so connections must not be reused across
+# loops. A NullPool keeps each connection bound to the loop that created it.
+_engine_options: dict[str, object] = {"pool_pre_ping": True, "echo": settings.debug}
+if settings.app_env == "test":
+    _engine_options["poolclass"] = NullPool
+
 engine: AsyncEngine = create_async_engine(
-    settings.database_url,
-    pool_pre_ping=True,
-    echo=settings.debug,
+    settings.database_url, **_engine_options
 )
 
 SessionLocal = async_sessionmaker(
