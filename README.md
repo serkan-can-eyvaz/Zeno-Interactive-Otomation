@@ -461,7 +461,11 @@ Permissions are defined once in `app/core/permissions.py`; endpoints depend on
 `*` Admins cannot modify owner accounts or grant the owner role. Additional
 safeguards:
 
-- The last active owner cannot be deactivated or demoted.
+- The last active owner cannot be deactivated or demoted. Owner-governance
+  mutations (owner creation, role changes, deactivations, bootstrap) take a
+  PostgreSQL transaction-scoped advisory lock (`pg_advisory_xact_lock`) before
+  reading the owner count, so concurrent requests cannot remove the last
+  active owner. The count check and the mutation commit atomically.
 - Users cannot change their own role or deactivate themselves.
 - Member/profile updates only expose self-service fields; no UI/API trust is
   placed in the frontend.
@@ -616,10 +620,13 @@ tests. It never touches the development database. Tests cover:
 - session revocation on deactivation and role change,
 - team membership create/update/deactivate and audit entries,
 - audit event coverage and absence of secrets,
-- one-time bootstrap creation and second-run refusal,
+- one-time bootstrap creation, second-run refusal and rollback cleanliness,
+- concurrent bootstrap attempts (only one succeeds, no partial records) and
+  concurrent owner demotion/deactivation (at least one active owner remains) —
+  these run against real PostgreSQL and rely on the transaction advisory lock,
 - existing health, error-envelope and request-ID tests.
 
-Current result: **47 passed**.
+Current result: **51 passed**.
 
 ---
 
@@ -714,6 +721,8 @@ docker compose up --build
   shared store.
 - Audit log is append-only (no mutation endpoints and a DB trigger blocking
   UPDATE/DELETE). It never stores passwords or raw tokens.
+- Cross-row invariants (last active owner, single bootstrap) use PostgreSQL
+  transaction advisory locks, so they hold under concurrent requests.
 - Production: set `SESSION_COOKIE_SECURE=true`, serve over HTTPS, replace the
   example database password, and terminate TLS at a trusted proxy. The app
   currently uses the direct client IP; forwarding-header trust must be added

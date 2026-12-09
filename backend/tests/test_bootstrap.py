@@ -51,6 +51,10 @@ async def test_second_bootstrap_run_is_refused(db) -> None:
 
     count = await db.scalar(select(func.count(User.id)))
     assert count == 1
+    intruder = await db.scalar(
+        select(User).where(User.username == "intruder")
+    )
+    assert intruder is None
 
 
 @pytest.mark.asyncio

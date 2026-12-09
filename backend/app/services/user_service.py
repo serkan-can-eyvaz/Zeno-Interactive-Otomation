@@ -13,6 +13,7 @@ from app.core.context import RequestContext
 from app.core.enums import AuditEventType, AuditResult, RoleName
 from app.core.exceptions import AppError
 from app.core.security import hash_password
+from app.db.locking import acquire_owner_governance_lock
 from app.models.role import Role
 from app.models.user import User
 from app.schemas.user import UserCreate, UserUpdate
@@ -49,6 +50,24 @@ async def get_user(db: AsyncSession, user_id: uuid.UUID) -> User:
         select(User)
         .options(selectinload(User.role))
         .where(User.id == user_id)
+    )
+    if user is None:
+        raise _not_found()
+    return user
+
+
+async def _reload_user(db: AsyncSession, user_id: uuid.UUID) -> User:
+    """Re-read a user (and role) inside the current lock-protected transaction.
+
+    ``populate_existing`` forces a fresh read even if the object is already in
+    the identity map, so decisions are based on committed state after waiting
+    for the advisory lock.
+    """
+    user = await db.scalar(
+        select(User)
+        .options(selectinload(User.role))
+        .where(User.id == user_id)
+        .execution_options(populate_existing=True)
     )
     if user is None:
         raise _not_found()
@@ -96,8 +115,12 @@ async def create_user(
     actor: User,
     context: RequestContext,
 ) -> User:
-    if data.role == RoleName.OWNER and actor.role.name != RoleName.OWNER.value:
-        raise _forbidden("Only an owner can create another owner.")
+    if data.role == RoleName.OWNER:
+        # Serialize owner creation with demotions/deactivations and bootstrap.
+        await acquire_owner_governance_lock(db)
+        actor = await _reload_user(db, actor.id)
+        if actor.role.name != RoleName.OWNER.value:
+            raise _forbidden("Only an owner can create another owner.")
 
     role = await get_role(db, data.role)
     user = User(
@@ -140,6 +163,13 @@ async def update_user(
     context: RequestContext,
 ) -> User:
     changed_fields: list[str] = []
+
+    if data.role is not None:
+        # Any role change is serialized against other owner-governance
+        # operations, then the target/actor are re-read from committed state.
+        await acquire_owner_governance_lock(db)
+        target = await _reload_user(db, target.id)
+        actor = await _reload_user(db, actor.id)
 
     if (
         target.id != actor.id
@@ -233,6 +263,11 @@ async def set_active(
     context: RequestContext,
 ) -> User:
     if not active:
+        # Lock before reading owner state; deactivation can remove an owner.
+        await acquire_owner_governance_lock(db)
+        target = await _reload_user(db, target.id)
+        actor = await _reload_user(db, actor.id)
+
         if target.id == actor.id:
             raise AppError(
                 "You cannot deactivate your own account.",
@@ -317,7 +352,11 @@ async def revoke_user_sessions(
 
 
 async def ensure_not_last_owner(db: AsyncSession, target: User) -> None:
-    """Refuse to remove the only active owner."""
+    """Refuse to remove the only active owner.
+
+    Callers must hold ``acquire_owner_governance_lock`` in the same
+    transaction so the count and the subsequent mutation are atomic.
+    """
     if target.role.name != RoleName.OWNER.value or not target.is_active:
         return
 
