@@ -11,7 +11,9 @@ services:
       POSTGRES_PASSWORD: ${ZENO_POSTGRES_PASSWORD:-change-me-strong-password}
       POSTGRES_DB: ${ZENO_POSTGRES_DB:-zeno_control_center}
     ports:
-      - "${ZENO_POSTGRES_PORT:-5432}:5432"
+      # Bind to loopback only. PostgreSQL stays reachable from the host for
+      # local development, but is never exposed on the VDS public interface.
+      - "127.0.0.1:${ZENO_POSTGRES_PORT:-5433}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:

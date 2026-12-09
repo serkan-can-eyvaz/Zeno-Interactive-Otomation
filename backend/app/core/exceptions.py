@@ -22,6 +22,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.core.middleware import REQUEST_ID_HEADER
+
 logger = logging.getLogger(__name__)
 
 
@@ -65,6 +67,8 @@ def _error_response(
     message: str,
     details: Any = None,
 ) -> JSONResponse:
+    request_id = getattr(request.state, "request_id", None)
+    headers = {REQUEST_ID_HEADER: request_id} if request_id else None
     return JSONResponse(
         status_code=status_code,
         content={
@@ -72,9 +76,10 @@ def _error_response(
                 "code": code,
                 "message": message,
                 "details": details,
-                "request_id": getattr(request.state, "request_id", None),
+                "request_id": request_id,
             }
         },
+        headers=headers,
     )
 
 

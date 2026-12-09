@@ -189,7 +189,7 @@ Copy-Item .env.example .env
 | `NEXT_PUBLIC_API_URL` | Backend URL as seen by the browser                   | `http://localhost:8000`              |
 | `BACKEND_PORT`        | Host port for the backend                            | `8000`                               |
 | `FRONTEND_PORT`       | Host port for the frontend                           | `3000`                               |
-| `ZENO_POSTGRES_PORT`  | Host port for PostgreSQL                             | `5432`                               |
+| `ZENO_POSTGRES_PORT`  | Loopback host port for PostgreSQL                    | `5433`                               |
 
 `ZENO_POSTGRES_PASSWORD` and the password inside `ZENO_DATABASE_URL` must match.
 
@@ -218,7 +218,15 @@ the schema is migrated automatically.
 | Frontend | <http://localhost:3000>          |
 | Backend  | <http://localhost:8000>          |
 | API docs | <http://localhost:8000/docs>     |
-| Postgres | `localhost:5432`                 |
+| Postgres | `127.0.0.1:5433` (loopback only) |
+
+> PostgreSQL is bound to `127.0.0.1:<ZENO_POSTGRES_PORT>` and defaults to host
+> port **5433** (inside the container it remains 5432). The loopback binding
+> means it is reachable from the development PC but **not** exposed on a VDS
+> public interface. 5433 avoids conflicts with a PostgreSQL instance already
+> installed on Windows. The backend reaches the database over the internal
+> Compose network at `db:5432`; no host publishing is needed for the
+> application to work.
 
 Stop the stack:
 
@@ -247,12 +255,13 @@ alembic upgrade head
 uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-When the backend runs on the host, PostgreSQL is reachable at `localhost`,
-not at the Compose service name `db`. Set this in `backend/.env` (it takes
-precedence over the root `.env` only for local runs):
+When the backend runs on the host, PostgreSQL is reachable at `localhost`
+(host port `5433` by default), not at the Compose service name `db`. Set this
+in `backend/.env` (it takes precedence over the root `.env` only for local
+runs):
 
 ```dotenv
-DATABASE_URL=postgresql+asyncpg://zeno:change-me-strong-password@localhost:5432/zeno_control_center
+DATABASE_URL=postgresql+asyncpg://zeno:change-me-strong-password@localhost:5433/zeno_control_center
 ```
 
 Alternatively use the root `.env` as-is and run only the backend inside Docker.
@@ -336,7 +345,19 @@ Readiness (database reachable):
 If PostgreSQL is unavailable, `/api/v1/health` returns **HTTP 503** with
 `"status": "degraded"` and `checks.database.status = "error"`.
 
-Check container health:
+### Compose health checks (actual behaviour)
+
+| Service  | Healthcheck command                              | Verifies                                      |
+| -------- | ------------------------------------------------ | --------------------------------------------- |
+| `db`     | `pg_isready -U $POSTGRES_USER -d $POSTGRES_DB`   | PostgreSQL accepts connections                |
+| `backend`| `GET /health` via Python `urllib`                | Uvicorn process responds (liveness)           |
+| `frontend`| `wget --spider /`                               | Next.js serves the application                |
+
+The backend starts only after `db` reports healthy
+(`depends_on: condition: service_healthy`). Its container healthcheck uses the
+**liveness** endpoint deliberately, so a temporary database outage does not
+restart the API; database connectivity is exposed separately by the readiness
+endpoint `/api/v1/health` (HTTP 503 when unavailable).
 
 ```powershell
 docker compose ps
@@ -393,8 +414,8 @@ Docker Desktop is not running. Start it and wait for "Engine running". On
 Windows, WSL 2 must be installed (`wsl --install`) and virtualization enabled
 in BIOS.
 
-**Port already in use (`3000`, `8000` or `5432`)**
-Change `FRONTEND_PORT`, `BACKEND_PORT` or `POSTGRES_PORT` in `.env`, or stop
+**Port already in use (`3000`, `8000` or `5433`)**
+Change `FRONTEND_PORT`, `BACKEND_PORT` or `ZENO_POSTGRES_PORT` in `.env`, or stop
 the process using the port:
 
 ```powershell

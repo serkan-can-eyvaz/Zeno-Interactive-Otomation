@@ -2,8 +2,12 @@ node_modules/
 .next/
 out/
 build/
+
+# Never send real environment files into the Docker build context.
 .env
-.env.local
-.env.*.local
+.env.*
+# ...but keep the placeholder template so it can be inspected/copied.
+!.env.example
+
 npm-debug.log*
 .DS_Store
