@@ -2,11 +2,13 @@
 
 Central control plane for Zeno Interactive's distributed production nodes.
 
-This repository contains **Task 02: Database and User System**, built on the
-approved Task 01 foundation. It provides the runnable skeleton — frontend,
-backend, database wiring and container infrastructure — plus the user,
-authentication, session, RBAC, team and audit-log foundation. Node agents and
-AI orchestration are not implemented yet.
+This repository contains **Task 01 (Foundation)**, **Task 02 (Database and
+User System)** and **Task 03 / Stage 1 (Zeno Core architecture)**. It provides
+the runnable skeleton — frontend, backend, database wiring and container
+infrastructure — plus the user, authentication, session, RBAC, team and
+audit-log foundation, and the module registry / integration contract design
+for Zeno Core. Node agents, external integrations and AI orchestration are not
+implemented yet.
 
 ---
 
@@ -24,6 +26,9 @@ pipelines. The current state includes:
   session tokens, HttpOnly cookies and CSRF protection.
 - Central RBAC (owner/admin/member/viewer), user management, the Team Manager
   data foundation and an append-only audit log.
+- Zeno Core module contracts: versioned manifests, explicit permission grants,
+  an adapter protocol, health states and extensible connection types. Stage 1
+  defines the boundaries; external tools are not integrated yet.
 - PostgreSQL managed through Docker Compose, with SQLAlchemy and Alembic.
 - Docker images and health checks designed to run the same way on a Windows
   development PC and later on a Linux VDS.
@@ -75,6 +80,25 @@ request/response contracts (`app/schemas`) are separated. The RBAC permission
 matrix lives in `app/core/permissions.py`; endpoints request a permission from
 the central authorization dependency rather than checking role names inline.
 
+### Zeno Core module boundaries (Task 03 / Stage 1)
+
+Zeno Core is the brain: it owns identity, RBAC, approvals, policy, central
+data, audit and the module registry. External tools are replaceable
+integrations, never the source of truth.
+
+- Contracts live in `backend/app/core/modules/`:
+  `ModuleManifest`, `ModuleAdapter`, connection/health enums and an in-memory
+  reference `ModuleRegistry`.
+- Modules declare required scopes (`namespace:action`); registration fails
+  unless an operator grant is a superset. Grants are immutable for the
+  registration lifetime and modules cannot grant themselves anything.
+- Connection types are defined for REST, MCP, webhook, node/worker and
+  external services. **None are implemented in Stage 1.**
+- Disabling or losing a module never stops the core; module actions are
+  denied while disabled.
+- Full architecture, data-ownership and VDS/Node topology:
+  [`Docs/architecture/zeno-core-stage1.md`](Docs/architecture/zeno-core-stage1.md).
+
 ---
 
 ## Repository structure
@@ -87,6 +111,7 @@ Zeno-Interactive-Otomation/
 ├── README.md
 ├── docker-compose.yml        # db + backend + frontend, with health checks
 ├── Docs/                     # Project vision / technical reference
+│   └── architecture/         # Zeno Core Stage 1 architecture
 │
 ├── backend/
 │   ├── alembic/              # Migrations (baseline + user system)
@@ -98,6 +123,7 @@ Zeno-Interactive-Otomation/
 │   │   │   └── router.py     # Aggregate v1 router
 │   │   ├── cli/bootstrap.py  # one-time first-owner creation
 │   │   ├── core/             # config, security, permissions, errors
+│   │   │   └── modules/      # manifest, adapter contract, registry
 │   │   ├── db/               # engine, sessions, base, role seed
 │   │   ├── models/           # User, Role, Team, Session, AuditLog
 │   │   ├── schemas/          # Pydantic request/response contracts
@@ -627,9 +653,11 @@ tests. It never touches the development database. Tests cover:
   concurrent owner demotion/deactivation (at least one active owner remains)
   with deterministic overlap synchronization around the real advisory lock;
   these run against real PostgreSQL,
+- module contract/registry semantics: self-grant rejection, grant subset,
+  version compatibility, connection types, disable isolation and health state,
 - existing health, error-envelope and request-ID tests.
 
-Current result: **52 passed**.
+Current result: **67 passed**.
 
 ---
 
@@ -726,6 +754,9 @@ docker compose up --build
   UPDATE/DELETE). It never stores passwords or raw tokens.
 - Cross-row invariants (last active owner, single bootstrap) use PostgreSQL
   transaction advisory locks, so they hold under concurrent requests.
+- External modules are integration adapters, not the core: they cannot access
+  the core database, self-grant scopes, bypass RBAC/approval rules, or stop
+  the core when they are disabled or unreachable.
 - Production: set `SESSION_COOKIE_SECURE=true`, serve over HTTPS, replace the
   example database password, and terminate TLS at a trusted proxy. The app
   currently uses the direct client IP; forwarding-header trust must be added
@@ -741,7 +772,8 @@ docker compose up --build
 | ------ | ------------------------------------------------------------ |
 | Task 01| Foundation: repo, frontend shell, API, database, Compose      |
 | Task 02| ✅ Database and user system: auth, sessions, RBAC, teams, audit |
-| Later  | Frontend auth UI, dynamic Zeno Nodes, Node Agents, task routing, AI orchestration, pipelines |
+| Task 03 / Stage 1 | ✅ Zeno Core boundaries, module registry contract, integration contract, data ownership |
+| Later  | Persistent module registry/API, Node Agents, approvals enforcement, external integrations, task routing, AI orchestration, pipelines |
 
 ---
 
