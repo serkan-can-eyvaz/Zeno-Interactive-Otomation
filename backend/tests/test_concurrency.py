@@ -31,6 +31,46 @@ CTX = RequestContext(
 )
 
 
+def _make_coordinated_lock(real_lock):
+    """Wrap the real advisory lock so both tasks truly overlap.
+
+    The first caller holds the real PostgreSQL transaction lock and waits
+    until the second caller has reached the lock. The second caller then
+    blocks inside the real ``pg_advisory_xact_lock``. Only after that does the
+    first caller continue to commit. The production lock implementation is
+    unchanged; this only adds deterministic scheduling around it.
+    """
+    calls = 0
+    second_attempting = asyncio.Event()
+
+    async def coordinated(db):
+        nonlocal calls
+        calls += 1
+        attempt = calls
+        if attempt == 2:
+            second_attempting.set()
+        await real_lock(db)
+        if attempt == 1:
+            await asyncio.wait_for(second_attempting.wait(), timeout=10)
+
+    return coordinated
+
+
+@pytest.fixture
+def coordinated_owner_lock(monkeypatch):
+    from app.db import locking
+
+    coordinated = _make_coordinated_lock(locking.acquire_owner_governance_lock)
+    monkeypatch.setattr(
+        "app.services.user_service.acquire_owner_governance_lock", coordinated
+    )
+    monkeypatch.setattr(
+        "app.services.bootstrap_service.acquire_owner_governance_lock",
+        coordinated,
+    )
+    return coordinated
+
+
 async def _bootstrap(username: str, email: str) -> tuple[str, str]:
     async with SessionLocal() as session:
         try:
@@ -48,22 +88,22 @@ async def _bootstrap(username: str, email: str) -> tuple[str, str]:
 
 
 async def _create_two_owners() -> tuple[uuid.UUID, uuid.UUID]:
-    async with SessionLocal() as session:
-        first = await create_first_owner(
-            session,
-            username="owner1",
-            email="owner1@example.com",
-            password=OWNER_PASSWORD,
-            first_name="Owner",
-            last_name="One",
-        )
-        first_id = first.id
-
+    """Insert two active owners directly (no bootstrap path in this helper)."""
     async with SessionLocal() as session:
         role = await session.scalar(
             select(Role).where(Role.name == RoleName.OWNER.value)
         )
         assert role is not None
+        first = User(
+            first_name="Owner",
+            last_name="One",
+            username="owner1",
+            email="owner1@example.com",
+            password_hash=hash_password(OWNER_PASSWORD),
+            role=role,
+            role_id=role.id,
+            is_active=True,
+        )
         second = User(
             first_name="Owner",
             last_name="Two",
@@ -74,11 +114,9 @@ async def _create_two_owners() -> tuple[uuid.UUID, uuid.UUID]:
             role_id=role.id,
             is_active=True,
         )
-        session.add(second)
+        session.add_all([first, second])
         await session.commit()
-        second_id = second.id
-
-    return first_id, second_id
+        return first.id, second.id
 
 
 async def _demote(actor_id: uuid.UUID, target_id: uuid.UUID) -> str:
@@ -131,7 +169,9 @@ async def _active_owner_count() -> int:
 
 
 @pytest.mark.asyncio
-async def test_concurrent_bootstrap_only_one_succeeds() -> None:
+async def test_concurrent_bootstrap_only_one_succeeds(
+    coordinated_owner_lock,
+) -> None:
     results = await asyncio.gather(
         _bootstrap("boot-a", "boot-a@example.com"),
         _bootstrap("boot-b", "boot-b@example.com"),
@@ -165,7 +205,9 @@ async def test_concurrent_bootstrap_only_one_succeeds() -> None:
 
 
 @pytest.mark.asyncio
-async def test_concurrent_owner_demotions_keep_one_active_owner() -> None:
+async def test_concurrent_owner_demotions_keep_one_active_owner(
+    coordinated_owner_lock,
+) -> None:
     owner1, owner2 = await _create_two_owners()
 
     # Owner 1 demotes owner 2 while owner 2 demotes owner 1.
@@ -179,7 +221,9 @@ async def test_concurrent_owner_demotions_keep_one_active_owner() -> None:
 
 
 @pytest.mark.asyncio
-async def test_concurrent_owner_deactivations_keep_one_active_owner() -> None:
+async def test_concurrent_owner_deactivations_keep_one_active_owner(
+    coordinated_owner_lock,
+) -> None:
     owner1, owner2 = await _create_two_owners()
 
     # Owner 1 deactivates owner 2 while owner 2 deactivates owner 1.

@@ -240,6 +240,41 @@ async def test_admin_cannot_touch_owner_or_grant_owner(
 
 
 @pytest.mark.asyncio
+async def test_only_owner_can_activate_an_owner_account(
+    owner_client, user_factory, client_factory, db
+) -> None:
+    inactive_owner = await user_factory(
+        username="inactiveowner",
+        email="inactiveowner@example.com",
+        role=RoleName.OWNER,
+        is_active=False,
+    )
+    await user_factory(username="admin", role=RoleName.ADMIN)
+
+    admin_client = client_factory()
+    assert (
+        await login(admin_client, "admin", TEST_PASSWORD)
+    ).status_code == 200
+
+    forbidden = await admin_client.post(
+        f"/api/v1/users/{inactive_owner.id}/activate",
+        headers=csrf_headers(admin_client),
+    )
+    assert forbidden.status_code == 403
+    assert forbidden.json()["error"]["code"] == "forbidden"
+
+    await db.refresh(inactive_owner)
+    assert inactive_owner.is_active is False
+
+    allowed = await owner_client.post(
+        f"/api/v1/users/{inactive_owner.id}/activate",
+        headers=csrf_headers(owner_client),
+    )
+    assert allowed.status_code == 200
+    assert allowed.json()["is_active"] is True
+
+
+@pytest.mark.asyncio
 async def test_last_owner_safeguard(owner, db) -> None:
     with pytest.raises(AppError) as exc_info:
         await user_service.ensure_not_last_owner(db, owner)

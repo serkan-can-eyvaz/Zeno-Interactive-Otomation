@@ -281,6 +281,14 @@ async def set_active(
             raise _forbidden("Only an owner can deactivate an owner account.")
         if target.role.name == RoleName.OWNER.value:
             await ensure_not_last_owner(db, target)
+    else:
+        # Enforced in the service layer, not only at the endpoint, so every
+        # caller (API, future workers, CLI) gets the same rule.
+        if (
+            target.role.name == RoleName.OWNER.value
+            and actor.role.name != RoleName.OWNER.value
+        ):
+            raise _forbidden("Only an owner can activate an owner account.")
 
     if target.is_active == active:
         return target

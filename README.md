@@ -458,8 +458,9 @@ Permissions are defined once in `app/core/permissions.py`; endpoints depend on
 | Create teams / manage members|  ✓    |  ✓    |   ✗    |   ✗    |
 | View audit log               |  ✓    |  ✓    |   ✗    |   ✗    |
 
-`*` Admins cannot modify owner accounts or grant the owner role. Additional
-safeguards:
+`*` Admins cannot modify owner accounts, grant the owner role, or activate /
+deactivate a passive owner. These rules are enforced in the service layer.
+Additional safeguards:
 
 - The last active owner cannot be deactivated or demoted. Owner-governance
   mutations (owner creation, role changes, deactivations, bootstrap) take a
@@ -616,17 +617,19 @@ tests. It never touches the development database. Tests cover:
   invalidation,
 - cookie flags, CSRF rejection and acceptance,
 - RBAC for anonymous, viewer, member, admin and owner, self-escalation,
-  last-owner safeguard, admin/owner boundaries,
+  last-owner safeguard, admin/owner boundaries (including that only an owner
+  may activate a passive owner account),
 - session revocation on deactivation and role change,
 - team membership create/update/deactivate and audit entries,
 - audit event coverage and absence of secrets,
 - one-time bootstrap creation, second-run refusal and rollback cleanliness,
 - concurrent bootstrap attempts (only one succeeds, no partial records) and
-  concurrent owner demotion/deactivation (at least one active owner remains) —
-  these run against real PostgreSQL and rely on the transaction advisory lock,
+  concurrent owner demotion/deactivation (at least one active owner remains)
+  with deterministic overlap synchronization around the real advisory lock;
+  these run against real PostgreSQL,
 - existing health, error-envelope and request-ID tests.
 
-Current result: **51 passed**.
+Current result: **52 passed**.
 
 ---
 
